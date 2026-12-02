@@ -4,8 +4,6 @@ import http from 'http';
 import https from 'https';
 import fsPromises from 'fs/promises';
 import { createReadStream } from 'fs';
-import CodecParser from 'codec-parser';
-import { Decoder } from 'ts-ebml';
 
 // WebM seek metadata is immutable for a given media URL. Reuse the parsed
 // header, Cues index and header prefix across repeated seeks in the same node.
@@ -15,10 +13,40 @@ const WEBM_PROBE_INFLIGHT = new Map();
 const WEBM_CUE_INDEX_INFLIGHT = new Map();
 const WEBM_HEADER_PREFIX_INFLIGHT = new Map();
 const WEBM_SEEK_CACHE_TTL_MS = 5 * 60 * 1000;
-const WEBM_SEEK_CACHE_MAX_ENTRIES = 32;
+const WEBM_SEEK_CACHE_MAX_ENTRIES = 16;
+const WEBM_SEEK_CACHE_MAX_BYTES = 8 * 1024 * 1024;
 const WEBM_HEADER_PREFIX_CACHE_MAX_BYTES = 2 * 1024 * 1024;
 const WEBM_SEEK_PREWARM_TAIL_BYTES = 512 * 1024;
 const WEBM_SEEK_PREWARM_ENABLED = process.env.NODELINK_WEBM_SEEK_PREWARM !== 'false';
+let webmSeekCacheSweepTimer = null;
+
+function entryByteSize(entry) {
+    return (entry?.prefixBuffer?.length || 0) + (entry?.probeData?.length || 0);
+}
+
+function pruneWebmSeekCache(now = Date.now()) {
+    let totalBytes = 0;
+    for (const [k, entry] of WEBM_SEEK_CACHE) {
+        if (entry.expiresAt <= now) WEBM_SEEK_CACHE.delete(k);
+        else totalBytes += entryByteSize(entry);
+    }
+    while (WEBM_SEEK_CACHE.size > WEBM_SEEK_CACHE_MAX_ENTRIES || totalBytes > WEBM_SEEK_CACHE_MAX_BYTES) {
+        const oldestKey = WEBM_SEEK_CACHE.keys().next().value;
+        if (oldestKey === undefined) break;
+        totalBytes -= entryByteSize(WEBM_SEEK_CACHE.get(oldestKey));
+        WEBM_SEEK_CACHE.delete(oldestKey);
+    }
+    if (WEBM_SEEK_CACHE.size === 0 && webmSeekCacheSweepTimer) {
+        clearInterval(webmSeekCacheSweepTimer);
+        webmSeekCacheSweepTimer = null;
+    }
+}
+
+function ensureWebmSeekCacheSweep() {
+    if (webmSeekCacheSweepTimer) return;
+    webmSeekCacheSweepTimer = setInterval(() => pruneWebmSeekCache(), 60_000);
+    webmSeekCacheSweepTimer.unref?.();
+}
 
 function getOrCreateSharedPromise(map, key, loader) {
     const existing = map.get(key);
@@ -57,14 +85,12 @@ function getWebmSeekCache(key) {
 
 function setWebmSeekCache(key, entry) {
     if (!key || !entry) return entry;
-    entry.expiresAt = Date.now() + WEBM_SEEK_CACHE_TTL_MS;
+    const now = Date.now();
+    entry.expiresAt = now + WEBM_SEEK_CACHE_TTL_MS;
     WEBM_SEEK_CACHE.delete(key);
     WEBM_SEEK_CACHE.set(key, entry);
-    while (WEBM_SEEK_CACHE.size > WEBM_SEEK_CACHE_MAX_ENTRIES) {
-        const oldestKey = WEBM_SEEK_CACHE.keys().next().value;
-        if (oldestKey === undefined) break;
-        WEBM_SEEK_CACHE.delete(oldestKey);
-    }
+    pruneWebmSeekCache(now);
+    if (WEBM_SEEK_CACHE.size > 0) ensureWebmSeekCacheSweep();
     return entry;
 }
 
@@ -1031,6 +1057,35 @@ async function findWebmCueSeekPoint(
     return { seekPoint, cueIndex };
 }
 
+function detectProbeCodec(probeData, contentType = '') {
+    if (!probeData || probeData.length < 4) return null;
+    const ascii = probeData.toString('ascii', 0, 4);
+
+    if (ascii === 'OggS') {
+        const header = probeData.subarray(0, Math.min(probeData.length, 256));
+        if (header.includes('OpusHead')) return 'opus';
+        if (header.includes('\x01vorbis')) return 'vorbis';
+        if (header.includes('\x7fFLAC')) return 'flac';
+        return 'ogg';
+    }
+    if (ascii === 'fLaC') return 'flac';
+    if (ascii === 'RIFF' && probeData.length >= 12 && probeData.toString('ascii', 8, 12) === 'WAVE') return 'wav';
+    if (ascii.startsWith('ID3')) return contentType.includes('aac') ? 'aac' : 'mpeg';
+    if (probeData[0] === 0xFF && (probeData[1] & 0xE0) === 0xE0) {
+        return ((probeData[1] & 0x06) >> 1) === 0 ? 'aac' : 'mpeg';
+    }
+
+    const mime = contentType.toLowerCase();
+    if (mime.includes('mpeg') || mime.includes('mp3')) return 'mpeg';
+    if (mime.includes('aac')) return 'aac';
+    if (mime.includes('flac')) return 'flac';
+    if (mime.includes('opus')) return 'opus';
+    if (mime.includes('vorbis')) return 'vorbis';
+    if (mime.includes('wav')) return 'wav';
+    if (mime.includes('ogg')) return 'ogg';
+    return null;
+}
+
 function detectContentType(buffer, originalMime, urlString = '') {
     if (!buffer || buffer.length < 4) return originalMime;
 
@@ -1654,68 +1709,37 @@ export async function seekableStream(urlString, startTime, endTime, httpHeaders 
                 meta.durationSource = 'container';
             }
 
-            try {
-                const decoder = new Decoder();
-                const elms = decoder.decode(probeData);
-                const durationEl = elms.find(e => e.name === 'Duration');
-                const timecodeScaleEl = elms.find(e => e.name === 'TimecodeScale');
-                const codecIdEl = elms.find(e => e.name === 'CodecID');
+            const codecId = webmHeaderInfo?.codecId ?? null;
+            const mime = codecId === 'A_OPUS'
+                ? 'audio/opus'
+                : codecId === 'A_VORBIS'
+                    ? 'audio/vorbis'
+                    : codecId
+                        ? `audio/webm; codecs=${codecId.toLowerCase()}`
+                        : 'audio/webm';
 
-                if (durationEl && durationEl.type !== 'm') {
-                    const duration = durationEl.value;
-                    const timecodeScale = (timecodeScaleEl && timecodeScaleEl.type !== 'm')
-                        ? timecodeScaleEl.value
-                        : 1000000;
-                    meta.durationMs = duration * (timecodeScale / 1000000);
-                    meta.durationSource = 'container';
-                }
-
-                const codecId = webmHeaderInfo?.codecId ?? (
-                    codecIdEl && codecIdEl.type !== 'm' ? codecIdEl.value : null
-                );
-                const mime = codecId === 'A_OPUS'
-                    ? 'audio/opus'
-                    : codecId === 'A_VORBIS'
-                        ? 'audio/vorbis'
-                        : codecId
-                            ? `audio/webm; codecs=${codecId.toLowerCase()}`
-                            : 'audio/webm';
-
-                meta.contentType = mime;
-                meta.codec = {
-                    container: 'webm',
-                    mime,
-                    codecName: codecId
-                };
-            } catch (error) {
-                const codecId = webmHeaderInfo?.codecId ?? null;
-                const mime = codecId === 'A_OPUS' ? 'audio/opus' : 'audio/webm';
-                meta.contentType = mime;
-                meta.codec = { container: 'webm', mime, codecName: codecId };
-                meta.warnings.push(`Error parsing probeData with ts-ebml: ${error.message}. Using the bounded EBML header parser.`);
-            }
+            meta.contentType = mime;
+            meta.codec = {
+                container: 'webm',
+                mime,
+                codecName: codecId
+            };
         }
 
         if (!isWebm && !isMp4) {
-            try {
-                const parser = new CodecParser(contentType);
-                const parsedFrames = parser.parseAll(probeData);
-
-                if (parsedFrames.length > 0 && parser.codec) {
-                    meta.codec = {
-                        container: parser.codec === 'mpeg' ? 'mp3' : parser.codec,
-                        mime: meta.contentType,
-                        codecName: parser.codec
-                    };
-                    if (meta.contentType.startsWith('application/ogg')) {
-                        meta.contentType = `audio/${parser.codec}`;
-                        meta.codec.mime = meta.contentType;
-                    }
-                } else {
-                    meta.codec = undefined;
+            const codec = detectProbeCodec(probeData, contentType);
+            if (codec) {
+                meta.codec = {
+                    container: codec === 'mpeg' ? 'mp3' : codec,
+                    mime: meta.contentType,
+                    codecName: codec
+                };
+                if (meta.contentType.startsWith('application/ogg')) {
+                    meta.contentType = `audio/${codec}`;
+                    meta.codec.mime = meta.contentType;
                 }
-            } catch (error) {
-                meta.warnings.push(`Error parsing probeData with codec-parser: ${error.message}`);
+            } else {
+                meta.codec = undefined;
             }
         }
     }

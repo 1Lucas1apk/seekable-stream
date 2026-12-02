@@ -1,6 +1,6 @@
 {
   "name": "@ecliptia/seekable-stream",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "A Node.js library to seek and stream remote audio files without WASM.",
   "main": "src/index.js",
   "type": "module",
@@ -19,10 +19,5 @@
     "nodejs"
   ],
   "author": "Luca",
-  "license": "ISC",
-  "dependencies": {
-    "codec-parser": "^2.5.0",
-    "prism-media": "^1.3.5",
-    "ts-ebml": "^3.0.2"
-  }
+  "license": "ISC"
 }
