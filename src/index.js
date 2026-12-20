@@ -4,6 +4,7 @@ import http from 'http';
 import https from 'https';
 import fsPromises from 'fs/promises';
 import { createReadStream } from 'fs';
+import { mp3AudioStart, mp3SeekInfo, mp3Offset } from './mp3.js';
 
 // WebM seek metadata is immutable for a given media URL. Reuse the parsed
 // header, Cues index and header prefix across repeated seeks in the same node.
@@ -1790,6 +1791,27 @@ export async function seekableStream(urlString, startTime, endTime, httpHeaders 
 
     let startByte = 0;
     let endByte = contentLength > 0 ? contentLength - 1 : Infinity;
+    let mp3 = null;
+    if (meta.codec?.container === 'mp3' && contentLength > 0) {
+        const start = mp3AudioStart(probeData);
+        if (start !== null && start < contentLength) {
+            let audio = probeData.subarray(start);
+            // Album artwork can push the first frame past the initial probe.
+            if (start && audio.length < 2048 && acceptRanges === 'bytes' && parsedUrl.protocol !== 'file:') {
+                try {
+                    audio = await fetchWithRange(parsedUrl, start, Math.min(start + 2047, contentLength - 1), httpHeaders, customRequestFn);
+                } catch (error) {
+                    meta.warnings.push(`MP3 frame probe failed: ${error.message}`);
+                }
+            }
+            mp3 = mp3SeekInfo(audio, contentLength - start);
+            if (mp3) {
+                mp3.start = start;
+                meta.durationMs = mp3.durationMs;
+                meta.durationSource = mp3.source;
+            }
+        }
+    }
     let effectiveDurationMs = meta.durationMs;
 
     if (!effectiveDurationMs && meta.contentLength > 0) {
@@ -1857,13 +1879,16 @@ export async function seekableStream(urlString, startTime, endTime, httpHeaders 
         }
     } else if (acceptRanges === 'bytes' && contentLength > 0 && effectiveDurationMs > 0) {
         if (typeof startTime === 'number' && startTime > 0) {
-            startByte = Math.floor((startTime / effectiveDurationMs) * contentLength);
+            startByte = mp3 ? mp3.start + mp3Offset(mp3, startTime)
+                : Math.floor((startTime / effectiveDurationMs) * contentLength);
         } else {
             startByte = 0;
         }
 
         if (typeof endTime === 'number' && endTime > 0) {
-            endByte = Math.min(contentLength - 1, Math.floor((endTime / effectiveDurationMs) * contentLength));
+            const end = mp3 ? mp3.start + mp3Offset(mp3, endTime)
+                : Math.floor((endTime / effectiveDurationMs) * contentLength);
+            endByte = Math.min(contentLength - 1, end);
         } else {
             endByte = contentLength > 0 ? contentLength - 1 : Infinity;
         }
